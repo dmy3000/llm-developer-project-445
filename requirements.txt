@@ -1,0 +1,12 @@
+openai-agents==0.26.2
+mcp==2.3.0
+pyjwt[crypto]==2.15.1
+fastapi==0.165.2
+uvicorn==0.56.0
+starlette==1.10.0
+pydantic==2.14.4
+python-dotenv==1.2.4
+pyyaml==6.0.4
+psycopg[binary]==3.3.9
+httpx==0.29.0
+dogwood-py==0.0.12

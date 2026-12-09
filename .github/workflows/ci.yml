@@ -1,0 +1,68 @@
+# Поднимает контур из кода репозитория и гоняет smoke-проверки всех шагов.
+# Пока шаги не закончены, часть групп красная, и по выводу видно, какие уже проходят.
+name: smoke
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+
+    services:
+      db:
+        image: pgvector/pgvector:pg19
+        env:
+          POSTGRES_USER: operator
+          POSTGRES_PASSWORD: operator
+          POSTGRES_DB: operator
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U operator -d operator"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+
+    env:
+      PG_DSN: postgresql://operator:operator@127.0.0.1:5434/operator
+      # smoke к модели не обращается, адрес заведомо мёртвый
+      LLM_BASE_URL: http://127.0.0.1:9/v1
+      LLM_MODEL: none
+      LLM_API_KEY: none
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+          cache: pip
+
+      - name: Зависимости, схема и демо-данные
+        run: make setup
+
+      - name: Процессы контура
+        run: |
+          mkdir -p logs
+          for svc in stand api actions pdp guardrail; do
+            nohup make -s "$svc" > "logs/$svc.log" 2>&1 &
+          done
+          # Любой HTTP-ответ значит, что процесс слушает порт. Процесс шага,
+          # который ещё не написан, не поднимется, и smoke покажет его группу красной.
+          for _ in $(seq 1 30); do
+            down=0
+            for port in 8100 8000 8220 9100 8300; do
+              curl -s -o /dev/null "http://127.0.0.1:$port/" || down=1
+            done
+            [ "$down" = 0 ] && break
+            sleep 1
+          done
+
+      - name: Smoke-проверки
+        run: make smoke
+
+      - name: Логи процессов
+        if: failure()
+        run: tail -n 30 logs/*.log
