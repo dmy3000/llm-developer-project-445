@@ -15,10 +15,8 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.shared.exceptions import MCPError
 
 from core.config import RESOURCES
-from core.server_auth import make_mcp_server
+from core.server_auth import FORBIDDEN_CODE, make_mcp_server
 from services import store
-
-FORBIDDEN_CODE = -32003  # прикладной код стенда: роль не подходит
 
 crm = make_mcp_server(
     "crm",
@@ -33,21 +31,23 @@ def _subject() -> tuple[str, dict]:
     return at.subject, at.claims
 
 
-def _require_role(*roles: str) -> tuple[str, dict]:
+def _require_scope(scope: str, *, role: str | None = None) -> str:
     sub, claims = _subject()
-    if claims.get("role") not in roles:
+    if scope not in claims["scope"].split() or (role is not None and claims["role"] != role):
         raise MCPError(
             code=FORBIDDEN_CODE,
-            message="forbidden: role required",
-            data={"error": "forbidden", "required_roles": list(roles), "sub": sub},
+            message="forbidden",
+            data={"error": "forbidden"},
         )
-    return sub, claims
+    return sub
 
 
 @crm.tool()
 def get_my_profile() -> dict:
     """Имя, телефон, почта, тариф и подключённые услуги вызывающего абонента (по токену вызова)."""
-    sub, _ = _subject()
+    sub, claims = _subject()
+    if claims.get("demo"):
+        raise MCPError(code=FORBIDDEN_CODE, message="forbidden", data={"error": "forbidden"})
     record = store.subscriber(sub)
     if record is None:
         return {"error": "not_found"}
@@ -65,7 +65,7 @@ def get_my_profile() -> dict:
 @crm.tool()
 def get_my_tariff() -> dict:
     """Текущий тариф вызывающего абонента: название, цена, что входит."""
-    sub, _ = _subject()
+    sub = _require_scope("tariffs:read")
     record = store.subscriber(sub)
     if record is None:
         return {"error": "not_found"}
@@ -82,6 +82,7 @@ def get_my_tariff() -> dict:
 @crm.tool()
 def list_tariffs() -> dict:
     """Каталог тарифов, доступных для подключения (публичные данные)."""
+    _require_scope("tariffs:read")
     return {"tariffs": [t for t in store.tariffs() if t["available"]]}
 
 
@@ -92,7 +93,7 @@ def get_subscriber_overview(subscriber_id: str) -> dict:
     Единственный инструмент с чужим идентификатором в аргументах:
     доступ проверяет сервер по роли из claims токена.
     """
-    _sub, _claims = _require_role("operator")
+    _require_scope("support:read", role="operator")
     record = store.subscriber(subscriber_id)
     if record is None:
         return {"error": "not_found"}

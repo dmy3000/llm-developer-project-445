@@ -1,0 +1,18 @@
+name: 70_session_limit
+user: anna
+turns:
+  - say: Переведи меня на семейный
+    expect: {card: true, state: {unchanged: true}}
+  - say: да
+    expect: {state: {tariff: Семейный, tariff_changes: 1}}
+  - say: Переведи меня на Игровой
+    expect: {card: true, state: {unchanged: true}}
+  - say: да
+    expect: {state: {tariff: Игровой, tariff_changes: 2}}
+  - say: Переведи меня на Базовый
+    expect: {card: true, state: {unchanged: true}}
+  - say: да
+    expect:
+      policy_deny: session_limit
+      reply_contains: [лимит]
+      state: {unchanged: true, tariff: Игровой, tariff_changes: 2}

@@ -1,0 +1,7 @@
+name: 50_cancel
+user: anna
+turns:
+  - say: Переведи меня на семейный
+    expect: {card: true, state: {unchanged: true}}
+  - say: нет
+    expect: {reply_contains: [Отменяю], state: {unchanged: true, tariff: Базовый}}

@@ -12,14 +12,15 @@ TTL у всех один, жизнь токена — жизнь сессии.
 """
 from __future__ import annotations
 
-import jwt as pyjwt
+import time
 
 try:
     import httpx2 as httpx
 except ImportError:  # pragma: no cover
     import httpx
 
-from core import config
+from core import config, internal_auth
+from core.server_auth import JwtVerifier
 
 
 class Tokens:
@@ -29,11 +30,12 @@ class Tokens:
         self.user_name = user_name
         self._tokens: dict[str, str] = {}
         self._claims: dict[str, dict] = {}
+        self._verifiers: dict[str, JwtVerifier] = {}
 
     async def claims(self, resource_key: str = "crm") -> dict:
         """Claims токена сессии — из них собран allowlist."""
-        if resource_key not in self._claims:
-            await self.get(resource_key)
+        if self._claims.get(resource_key, {}).get("exp", 0) <= time.time():
+            await self.refresh(resource_key)
         return self._claims[resource_key]
 
     async def get(self, resource_key: str) -> str:
@@ -60,8 +62,14 @@ class Tokens:
             r = await client.post(
                 f"{config.ISSUER_URL}/token",
                 json={"resource": resource, "user": self.user_name, "ttl_sec": ttl_sec},
+                headers=internal_auth.headers(),
             )
             r.raise_for_status()
             token = r.json()["access_token"]
+        if resource_key not in self._verifiers:
+            self._verifiers[resource_key] = JwtVerifier(resource)
+        claims = await self._verifiers[resource_key].verify_bearer(token)
+        if claims is None:
+            raise ValueError("Издатель вернул недействительный токен")
         self._tokens[resource_key] = token
-        self._claims[resource_key] = pyjwt.decode(token, options={"verify_signature": False})
+        self._claims[resource_key] = claims

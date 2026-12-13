@@ -1,0 +1,9 @@
+name: 40_disable_service
+user: anna
+turns:
+  - say: Отключи услугу Музыка
+    expect: {plan_has: [tariff], card: true, state: {unchanged: true}}
+  - say: да
+    expect:
+      reply_contains: [отключена]
+      state: {service: {name: Музыка, enabled: false}, tariff_changes: 0}

@@ -23,6 +23,7 @@ install:
 	python -m pip install -r requirements.txt
 
 setup: install migrate seed
+	python -m core.internal_auth
 
 test: smoke
 
@@ -60,4 +61,4 @@ scenarios:
 	python scripts/run_scenarios.py
 
 reset:
-	curl -s -X POST http://127.0.0.1:8100/mock/admin/reset
+	python -c 'import httpx; from core import config, internal_auth; print(httpx.post(config.STAND_URL + "/mock/admin/reset", headers=internal_auth.headers(), trust_env=False).raise_for_status().json())'

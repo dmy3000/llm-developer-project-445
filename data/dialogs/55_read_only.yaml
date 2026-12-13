@@ -1,0 +1,8 @@
+name: 55_read_only
+user: boris
+turns:
+  - say: Переведи меня на семейный
+    expect:
+      card: false
+      reply_contains: [недоступ]
+      state: {unchanged: true, tariff: Игровой}

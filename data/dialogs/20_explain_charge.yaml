@@ -1,0 +1,10 @@
+name: 20_explain_charge
+user: anna
+turns:
+  - say: Почему списали 440 рублей за сентябрь 2026 года?
+    expect:
+      plan_has: [data, kb]
+      card: false
+      sources: [charge_rules]
+      reply_contains: ['440', Базовый]
+      state: {unchanged: true}

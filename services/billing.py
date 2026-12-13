@@ -7,9 +7,10 @@
 from __future__ import annotations
 
 from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.shared.exceptions import MCPError
 
 from core.config import RESOURCES
-from core.server_auth import make_mcp_server
+from core.server_auth import FORBIDDEN_CODE, make_mcp_server
 from services import store
 
 billing = make_mcp_server(
@@ -22,6 +23,8 @@ billing = make_mcp_server(
 def _subject() -> str:
     at = get_access_token()
     assert at is not None, "инструмент вызван без аутентифицированного токена"
+    if "charges:read" not in at.scopes:
+        raise MCPError(code=FORBIDDEN_CODE, message="forbidden", data={"error": "forbidden"})
     return at.subject
 
 

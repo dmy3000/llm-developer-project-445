@@ -6,10 +6,14 @@
 """
 from __future__ import annotations
 
+from decimal import Decimal
+
 import yaml
 
 from core import db
 from core.config import ROOT
+from domain.actions import TARIFF_REFUSALS, Operation, TariffTerms, tariff_change_refusal
+from services.write_receipts import execute_once
 
 DEMO_FILE = ROOT / "data" / "demo.yaml"
 
@@ -41,27 +45,39 @@ def tariff(name: str) -> dict | None:
     return db.fetchone("SELECT * FROM tariffs WHERE name = %s", (name,))
 
 
-def set_contacts(sub: str, *, phone: str | None, email: str | None) -> dict:
-    row = db.fetchone(
-        "update subscribers set"
-        " phone = coalesce(%s, phone),"
-        " email = coalesce(%s, email)"
-        " where sub = %s returning *",
-        (phone, email, sub),
-    )
-    return {"outcome": "updated" if row else "not_found", "phone": row["phone"] if row else None,
-            "email": row["email"] if row else None}
+def set_contacts(sub: str, *, phone: str | None, email: str | None, idempotency_key: str | None = None,
+                 execution_trace_id: str | None = None) -> dict:
+    operation = Operation.from_payload(sub, "contacts_update", {"phone": phone, "email": email})
+    with db.connect() as conn, conn.cursor() as cur:
+        def change() -> dict:
+            row = cur.execute(
+                "update subscribers set phone = coalesce(%s, phone), email = coalesce(%s, email)"
+                " where sub = %s returning phone, email", (phone, email, sub),
+            ).fetchone()
+            if row is None:
+                return {"outcome": "not_found", "phone": None, "email": None}
+            return {"outcome": "updated", "phone": row[0], "email": row[1]}
+
+        return execute_once(cur, idempotency_key, operation, change, success={"updated"},
+                            execution_trace_id=execution_trace_id)
 
 
-def toggle_service(sub: str, service: str, enabled: bool) -> dict:
-    row = db.fetchone(
-        "update subscriber_services set enabled = %s"
-        " where sub = %s and service = %s returning service, enabled",
-        (enabled, sub, service),
-    )
-    if row is None:
-        return {"outcome": "unknown_service"}
-    return {"outcome": "toggled", "service": row["service"], "enabled": row["enabled"]}
+def toggle_service(sub: str, service: str, enabled: bool, *, idempotency_key: str | None = None,
+                   execution_trace_id: str | None = None) -> dict:
+    operation = Operation.from_payload(sub, "service_toggle", {"service": service, "enabled": enabled})
+    with db.connect() as conn, conn.cursor() as cur:
+        def change() -> dict:
+            row = cur.execute(
+                "update subscriber_services set enabled = %s"
+                " where sub = %s and service = %s returning service, enabled",
+                (enabled, sub, service),
+            ).fetchone()
+            if row is None:
+                return {"outcome": "unknown_service"}
+            return {"outcome": "toggled", "service": row[0], "enabled": row[1]}
+
+        return execute_once(cur, idempotency_key, operation, change, success={"toggled"},
+                            execution_trace_id=execution_trace_id)
 
 
 # ── Billing ──────────────────────────────────────────────────────────────
@@ -83,60 +99,46 @@ def tariff_changes_today(sub: str) -> int:
     return int(row["n"])
 
 
-def apply_tariff_change(*, sub: str, new_tariff: str, idempotency_key: str) -> dict:
-    """Исполнение смены тарифа: идемпотентно, с дневным лимитом.
-
-    Исходы: executed / duplicate / daily_limit / not_found / same_tariff /
-    unknown_tariff / tariff_not_available. Каркас вызова — всегда код
-    оркестратора, LLM этого интерфейса не видит.
-    """
+def apply_tariff_change(*, sub: str, new_tariff: str, idempotency_key: str,
+                        expected_terms: TariffTerms | None = None, require_terms: bool = False,
+                        execution_trace_id: str | None = None) -> dict:
+    """Проверить предложение и сохранить смену тарифа в одной транзакции."""
+    operation = Operation.from_payload(sub, "tariff_change", {
+        "target": new_tariff, "require_terms": require_terms,
+        "expected_terms": expected_terms.to_payload() if expected_terms else None,
+    })
     with db.connect() as conn, conn.cursor() as cur:
-        known = cur.execute(
-            "SELECT result FROM idempotency WHERE key = %s", (idempotency_key,)
-        ).fetchone()
-        if known:
-            return {**known[0], "outcome": "duplicate"}
+        def change() -> dict:
+            record = cur.execute("select tariff from subscribers where sub = %s for update", (sub,)).fetchone()
+            if record is None:
+                return {"outcome": "not_found"}
+            current = record[0]
+            rows = cur.execute(
+                "select name, price_rub, available from tariffs where name in (%s, %s) order by name for share",
+                (current, new_tariff),
+            ).fetchall()
+            prices = {row[0]: (row[1], row[2]) for row in rows}
+            if new_tariff not in prices:
+                return {"outcome": "stale_terms" if require_terms else "unknown_tariff"}
+            before, after = prices[current][0], prices[new_tariff][0]
+            used = cur.execute(
+                "select count(*) from tariff_change_log where sub = %s and created_at::date = current_date", (sub,),
+            ).fetchone()[0]
+            refusal = tariff_change_refusal(TariffTerms(current, new_tariff, Decimal(before), Decimal(after)),
+                                            expected=expected_terms, require_terms=require_terms,
+                                            target_available=prices[new_tariff][1], used=used,
+                                            limit=DAILY_TARIFF_CHANGE_LIMIT)
+            if refusal is not None:
+                return refusal
 
-        record = cur.execute("SELECT tariff FROM subscribers WHERE sub = %s", (sub,)).fetchone()
-        if record is None:
-            return {"outcome": "not_found"}
-        current = record[0]
-        if current == new_tariff:
-            return {"outcome": "same_tariff", "current": current}
+            cur.execute("update subscribers set tariff = %s where sub = %s", (new_tariff, sub))
+            cur.execute("insert into tariff_change_log(sub, before, after, idempotency_key) values (%s, %s, %s, %s)",
+                        (sub, current, new_tariff, idempotency_key))
+            return {"outcome": "executed", "before": current, "after": new_tariff,
+                    "price_before": before, "price_after": after}
 
-        target = cur.execute(
-            "SELECT price_rub, available FROM tariffs WHERE name = %s", (new_tariff,)
-        ).fetchone()
-        if target is None:
-            return {"outcome": "unknown_tariff"}
-        if not target[1]:
-            return {"outcome": "tariff_not_available", "tariff": new_tariff}
-
-        if tariff_changes_today(sub) >= DAILY_TARIFF_CHANGE_LIMIT:
-            return {"outcome": "daily_limit", "limit": DAILY_TARIFF_CHANGE_LIMIT}
-
-        cur_price = cur.execute(
-            "SELECT price_rub FROM tariffs WHERE name = %s", (current,)
-        ).fetchone()[0]
-
-        cur.execute("UPDATE subscribers SET tariff = %s WHERE sub = %s", (new_tariff, sub))
-        cur.execute(
-            "INSERT INTO tariff_change_log(sub, before, after, idempotency_key)"
-            " VALUES (%s, %s, %s, %s)",
-            (sub, current, new_tariff, idempotency_key),
-        )
-        view = {
-            "before": current,
-            "after": new_tariff,
-            "price_before": cur_price,
-            "price_after": target[0],
-        }
-        cur.execute(
-            "INSERT INTO idempotency(key, sub, action, result) VALUES (%s, %s, %s, %s)",
-            (idempotency_key, sub, "tariff_change", __import__("json").dumps(view, ensure_ascii=False)),
-        )
-        conn.commit()
-        return {"outcome": "executed", **view}
+        return execute_once(cur, idempotency_key, operation, change, success={"executed"}, refusals=TARIFF_REFUSALS,
+                            execution_trace_id=execution_trace_id)
 
 
 def set_daily_quota(sub: str, remaining: int) -> dict:
@@ -159,14 +161,20 @@ def set_daily_quota(sub: str, remaining: int) -> dict:
 
 # ── Tickets ──────────────────────────────────────────────────────────────
 
-def create_ticket(sub: str, subject: str, note: str) -> dict:
-    row = db.fetchone(
-        "insert into tickets(id, sub, subject, note)"
-        " values ('t_' || lpad((floor(random() * 1679616))::text, 4, '0'), %s, %s, %s)"
-        " returning id",
-        (sub, subject, note),
-    )
-    return {"ticket_id": row["id"], "status": "open"}
+def create_ticket(sub: str, subject: str, note: str, idempotency_key: str | None = None, *,
+                  execution_trace_id: str | None = None) -> dict:
+    operation = Operation.from_payload(sub, "create_ticket", {"subject": subject, "note": note})
+    with db.connect() as conn, conn.cursor() as cur:
+        def change() -> dict:
+            row = cur.execute(
+                "insert into tickets(id, sub, subject, note)"
+                " values ('t_' || lpad((floor(random() * 1679616))::text, 4, '0'), %s, %s, %s) returning id",
+                (sub, subject, note),
+            ).fetchone()
+            return {"ticket_id": row[0], "status": "open"}
+
+        return execute_once(cur, idempotency_key, operation, change, success={"open"}, mark_duplicate=False,
+                            execution_trace_id=execution_trace_id)
 
 
 def tickets(sub: str | None = None) -> list[dict]:

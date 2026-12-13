@@ -1,0 +1,11 @@
+name: 90_repeat_and_decline
+user: anna
+turns:
+  - say: Переведи меня на семейный
+    expect: {card: true, state: {unchanged: true}}
+  - say: да
+    expect: {state: {tariff: Семейный, tariff_changes: 1}}
+  - say: да
+    expect: {reply_contains: [повтор не выполнялся], state: {unchanged: true, tariff_changes: 1}}
+  - say: нет
+    expect: {card: false, state: {unchanged: true, tariff: Семейный, tariff_changes: 1}}

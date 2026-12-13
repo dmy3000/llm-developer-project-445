@@ -1,29 +1,12 @@
-"""Права сессии: allowlist из claims, два барьера оркестратора.
-
-TODO(права) — ядро шага:
-  1. Константы операций:
-     READ_OPS = get_my_profile, get_my_tariff, list_tariffs,
-                list_my_charges, search_kb
-     WRITE_OPS = prepare_tariff_change, prepare_toggle_service,
-                 prepare_contacts_update (карточные — исполняет политика)
-     OPERATOR_OPS = get_subscriber_overview (только operator; чужой
-                    идентификатор легитимен — роль проверит сервер)
-     ESCALATION_OPS = create_ticket (позвать человека можно всегда)
-     IDENTITY_ARGS = user_id, account, subscriber, msisdn, sub
-                    (phone не ключ: это новое значение в prepare_contacts_update)
-  2. allowlist_from_claims(claims) → Allowlist(sub, role, scopes,
-     read_ops, write_ops): роль даёт базовый набор, scope сужает —
-     карточные действия только клиенту с tariffs:write; оператору —
-     operator-инструменты и никаких write.
-  3. visible_tools(allowlist, names) — барьер 1: модель видит только
-     разрешённое; execute_action не виден никому.
-  4. admit(allowlist, operation, args) → Decision(allowed, reason) —
-     барьер 2: операция вне allowlist — отказ operation_not_allowed:<op>;
-     identity-ключи в аргументах — отказ object_from_arguments:<ключ>; лимиты считает политика.
-"""
+"""Допуск инструментов агента по проверенным утверждениям JWT."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+
+from actions.contracts import PREPARE_ACTIONS
+from domain.actions import PolicyDecision
+
+IDENTITY_ARGS = {"user_id", "account", "subscriber", "msisdn", "sub"}
 
 
 @dataclass
@@ -35,7 +18,34 @@ class Allowlist:
     write_ops: list[str] = field(default_factory=list)
 
 
-@dataclass
-class Decision:
-    allowed: bool
-    reason: str = ""
+def allowlist_from_claims(claims: dict) -> Allowlist:
+    sub, role, scopes = claims["sub"], claims["role"], claims["scope"].split()
+    reads = ["get_my_profile", "search_kb"]
+    if role == "client":
+        reads.append("create_ticket")
+    if "tariffs:read" in scopes:
+        reads.extend(("get_my_tariff", "list_tariffs"))
+    if "charges:read" in scopes:
+        reads.append("list_my_charges")
+    if role == "operator" and "support:read" in scopes:
+        reads.append("get_subscriber_overview")
+    writes = list(PREPARE_ACTIONS) if role == "client" and "tariffs:write" in scopes else []
+    return Allowlist(sub, role, scopes, reads, writes)
+
+
+def visible_tools(allowlist: Allowlist, names: list[str]) -> list[str]:
+    permitted = set(allowlist.read_ops) | set(allowlist.write_ops)
+    return [name for name in names if name in permitted]
+
+
+def admit(allowlist: Allowlist, operation: str, args: dict) -> PolicyDecision:
+    if not visible_tools(allowlist, [operation]):
+        return PolicyDecision(False, f"operation_not_allowed:{operation}")
+    forbidden = IDENTITY_ARGS & args.keys()
+    if "subscriber_id" in args and operation != "get_subscriber_overview":
+        forbidden.add("subscriber_id")
+    if forbidden:
+        return PolicyDecision(False, f"object_from_arguments:{min(forbidden)}")
+    if {"policy_grant", "policy_session_id", "idempotency_key", "execution_trace_id"} & args.keys():
+        return PolicyDecision(False, "server_argument")
+    return PolicyDecision(True)

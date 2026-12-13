@@ -19,6 +19,8 @@ from mcp.server.auth.provider import AccessToken, TokenVerifier
 
 from core.config import ISSUER_URL
 
+FORBIDDEN_CODE = -32003
+
 try:
     import httpx2 as httpx
 except ImportError:  # pragma: no cover
@@ -68,7 +70,10 @@ class JwtVerifier(TokenVerifier):
         """
         try:
             header = jwt.get_unverified_header(token)
-            key = await self.jwks.get(header.get("kid"))
+            kid = header.get("kid")
+            if header.get("alg") != "RS256" or not isinstance(kid, str) or not kid:
+                return None
+            key = await self.jwks.get(kid)
             if not key:
                 return None
             public_pem = jwt.algorithms.RSAAlgorithm.from_jwk(key)
@@ -78,9 +83,14 @@ class JwtVerifier(TokenVerifier):
                 algorithms=["RS256"],
                 audience=self.resource,
                 issuer=ISSUER_URL,
+                options={"require": ["iss", "aud", "exp", "sub", "role", "scope"], "strict_aud": True},
             )
-        except (jwt.PyJWTError, httpx.HTTPError):
+        except (jwt.PyJWTError, httpx.HTTPError, KeyError, TypeError, ValueError, OverflowError):
             # кривой токен или недоступна публикация ключей — вызов не обслуживается
+            return None
+        if (type(claims["exp"]) is not int or not isinstance(claims["sub"], str)
+                or not claims["sub"].strip() or claims["role"] not in ("client", "operator")
+                or not isinstance(claims["scope"], str)):
             return None
         return claims
 

@@ -4,17 +4,20 @@
 доверенный клиент — выпускает у издателя токены для всех MCP-серверов
 (по одному на resource, RFC 8707) и держит открытые соединения.
 
-Готово — в контрактах меняется одна строка (resource_keys), в правах вы ДОПОЛНИТЕ Session полями
-claims / allowlist / pep / guard_state: claims токена определяют allowlist
-(app.permissions), pep — клиент PDP (app.pep, лениво), guard_state —
-verdikt guardrail хода. Там же функция pep_of(session) — отдаёт PEP
-сессии, создавая его при первом обращении (её зовёт оркестратор и smoke).
+Права определяются по проверенному JWT. Сессия PDP открывается перед записью.
 """
 from __future__ import annotations
 
+import asyncio
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 
+from app.guardrail_client import GuardState
+from app.card_turns import CardDecisionTurn, CardTurn
+from app.ticket_turns import TicketTurn
+from app.pep import Pep, SessionPreparation
+from app.permissions import Allowlist, allowlist_from_claims
 from core import config, db
 from core.mcpclient import McpPool
 from core.tokens import Tokens
@@ -31,7 +34,28 @@ class Session:
     trace_id: str = ""                           # сквозной id текущего хода
     planner: object | None = None                # собирается лениво на первом ходе
     pending_card: object | None = None           # живая карточка подтверждения
-    session_id: str = field(default_factory=lambda: f"sess_{uuid.uuid4().hex[:8]}")
+    text_pending_id: str | None = None  # явная привязка короткого ответа
+    guard_state: GuardState | None = None
+    session_id: str = field(default_factory=lambda: f"sess_{uuid.uuid4().hex}")
+    allowlist: Allowlist | None = None
+    pep: Pep = field(init=False)
+    turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_question: str = ""
+    last_facts: list[dict] = field(default_factory=list)
+    ticket_turns: dict[uuid.UUID, TicketTurn] = field(default_factory=dict)
+    card_turns: dict[uuid.UUID, CardTurn] = field(default_factory=dict)
+    card_decisions: dict[uuid.UUID, CardDecisionTurn] = field(default_factory=dict)
+    processing_messages: Counter[uuid.UUID] = field(default_factory=Counter)
+
+    def __post_init__(self) -> None:
+        self.pep = Pep(self.session_id)
+
+    async def refresh_permissions(self) -> Allowlist:
+        permissions = allowlist_from_claims(await self.tokens.claims())
+        if permissions.sub != self.user.sub:
+            raise ValueError("Субъект токена не совпадает с владельцем сессии")
+        self.allowlist = permissions
+        return permissions
 
     def note(self, tool: str) -> None:
         self.trace.append(tool)
@@ -46,18 +70,26 @@ async def open_session(login: str) -> Session:
         raise KeyError(f"неизвестный пользователь: {login}")
 
     tokens = Tokens(login)
-    # TODO(контракты): добавить "actions" — сессия подключится к action-MCP.
-    pool = McpPool(tokens, resource_keys=("crm", "billing", "kb"))
-    await pool.connect()
-
+    pool = McpPool(tokens, resource_keys=("crm", "billing", "kb", "actions"))
     session = Session(login=login, user=user, tokens=tokens, pool=pool)
-    db.execute(
-        "insert into sessions(session_id, login, sub) values (%s, %s, %s)",
-        (session.session_id, login, user.sub),
-    )
+    try:
+        await session.refresh_permissions()
+        await pool.connect()
+        db.execute(
+            "insert into sessions(session_id, login, sub) values (%s, %s, %s)",
+            (session.session_id, login, user.sub),
+        )
+    except BaseException:
+        await pool.close()
+        raise
     SESSIONS[session.session_id] = session
     return session
 
 
 def get(session_id: str) -> Session | None:
     return SESSIONS.get(session_id)
+
+
+def pep_of(session: Session) -> SessionPreparation:
+    """Программный вход для подготовки черновика вне чата."""
+    return SessionPreparation(session)

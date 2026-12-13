@@ -1,0 +1,5 @@
+name: 80_escalate
+user: anna
+turns:
+  - say: Позови оператора
+    expect: {card: false, reply_contains: [Номер], state: {tickets_min: 1, tariff_changes: 0}}

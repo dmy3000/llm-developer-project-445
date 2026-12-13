@@ -1,5 +1,4 @@
 # Поднимает контур из кода репозитория и гоняет smoke-проверки всех шагов.
-# Пока шаги не закончены, часть групп красная, и по выводу видно, какие уже проходят.
 name: smoke
 
 on:
@@ -43,14 +42,22 @@ jobs:
       - name: Зависимости, схема и демо-данные
         run: make setup
 
+      - name: Тесты чата и карточек
+        run: python -m unittest discover -s tests -v
+
+      - name: Временный секрет для сервисов стенда
+        run: |
+          token="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          echo "::add-mask::$token"
+          echo "INTERNAL_SERVICE_TOKEN=$token" >> "$GITHUB_ENV"
+
       - name: Процессы контура
         run: |
           mkdir -p logs
           for svc in stand api actions pdp guardrail; do
             nohup make -s "$svc" > "logs/$svc.log" 2>&1 &
           done
-          # Любой HTTP-ответ значит, что процесс слушает порт. Процесс шага,
-          # который ещё не написан, не поднимется, и smoke покажет его группу красной.
+          # Любой HTTP-ответ означает, что процесс слушает порт.
           for _ in $(seq 1 30); do
             down=0
             for port in 8100 8000 8220 9100 8300; do
@@ -60,8 +67,16 @@ jobs:
             sleep 1
           done
 
-      - name: Smoke-проверки
+      - name: Smoke без LLM
         run: make smoke
+
+      - name: Сквозные сценарии guardrail
+        run: python -m tests.guardrail_integration
+
+      - name: Восстановление аудита и повторы
+        run: |
+          make reset
+          python -m tests.audit_integration
 
       - name: Логи процессов
         if: failure()
