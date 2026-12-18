@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from core import config, db
+from core import config, db, demo
 
 YES = ("да", "ага", "давай", "конечно", "подтверждаю", "подтверди", "верно", "угу", "продолжай", "да подтверждаю")
 NO = ("нет", "не надо", "отмена", "отменить", "откажись", "не нужно", "стоп", "не подтверждаю")
@@ -73,6 +73,7 @@ def create(session, card: Card | str, details: dict | None = None, view: dict | 
     if card.session_id != session.session_id or card.sub != session.user.sub:
         raise ValueError("Карточка принадлежит другой сессии")
     with db.connect() as conn, conn.cursor() as cur:
+        demo.write_lock(cur, session.generation)
         cur.execute(
             "update pending_cards set state = 'replaced'"
             " where session_id = %s and sub = %s and state = 'pending'",

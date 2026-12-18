@@ -4,14 +4,22 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Collection
 
-from core import db
+from core import db, demo
 from domain.actions import Operation
 
 
 def execute_once(cursor, key: str | None, operation: Operation, change: Callable[[], dict], *,
                  success: Collection[str], refusals: Collection[str] = (), mark_duplicate: bool = True,
-                 execution_trace_id: str | None = None) -> dict:
+                 generation: int, attempt: str | None = None, execution_trace_id: str | None = None) -> dict:
+    try:
+        demo.write_lock(cursor, generation)
+    except demo.UnsafeDatabase:
+        return {"error": "denied", "reason": "policy_session_missing"}
+    if operation.action != "create_ticket" and not attempt and not (key and key.startswith("direct:")):
+        return {"error": "denied", "reason": "permission_missing"}
     if not key:
+        if operation.action != "create_ticket":
+            return {"error": "bad_arguments"}
         return change()
 
     # Пространство блокировок сервиса отдельно от блокировок оркестратора.
@@ -27,6 +35,20 @@ def execute_once(cursor, key: str | None, operation: Operation, change: Callable
                 return {**result, "outcome": "duplicate"}
             return result
 
+    if attempt:
+        origin = cursor.execute("""
+            select a.trace_id, a.request_hash, c.details from action_attempts a join pending_cards c
+              using(pending_id,session_id,sub,action)
+            where a.attempt_id=%s and a.generation=%s and a.idempotency_key=%s
+              and a.sub=%s and a.action=%s and c.state='confirming'
+              and a.expires_at>clock_timestamp() for share of c
+        """, (attempt, generation, key, operation.sub, operation.action)).fetchone()
+        if not origin:
+            return {"error": "denied", "reason": "confirmation_expired"}
+        execution_trace_id, digest, details = origin
+        if (Operation.from_payload(operation.sub, operation.action, details).request_hash != digest
+                or Operation.from_card(operation.sub, operation.action, details) != operation):
+            return {"error": "denied", "reason": "permission_mismatch"}
     result = change()
     outcome = result.get("outcome", result.get("status"))
     executed = outcome in success

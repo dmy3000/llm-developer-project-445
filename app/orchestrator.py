@@ -205,11 +205,10 @@ async def _apply_card(session: Session, card: cards.Card | None, answer: str, *,
         cards.settle(session, card, "confirming")
 
     try:
-        result = await call_mcp(session, "execute_action", {
-            "action": card.action, "pending_id": card.pending_id, "policy_grant": decision.grant,
-            "policy_session_id": session.session_id,
-            "details_json": json.dumps(card.details, ensure_ascii=False), "idempotency_key": key,
-        })
+        result = await session.pep.dispatch(
+            card, decision.grant, key, audit.current_trace() or session.trace_id or f"tr_{uuid.uuid4().hex}",
+            lambda args: call_mcp(session, "execute_action", args),
+        )
     except (Exception, asyncio.CancelledError):
         await audit.record(session, card.action, "error", key=key, detail="result_unknown")
         raise

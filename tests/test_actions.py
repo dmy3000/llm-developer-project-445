@@ -71,7 +71,8 @@ class DomainRulesTests(unittest.TestCase):
 
 class CardDecisionsTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.session = SimpleNamespace(session_id="owner", user=SimpleNamespace(sub="demo", scopes=["tariffs:write"]))
+        self.session = SimpleNamespace(session_id="owner", generation=1, trace_id="tr_original",
+                                       user=SimpleNamespace(sub="demo", scopes=["tariffs:write"]))
         allowlist = permissions.allowlist_from_claims({"sub": "demo", "role": "client", "scope": "tariffs:write"})
         self.session.allowlist = allowlist
         self.session.refresh_permissions = AsyncMock(return_value=allowlist)
@@ -98,7 +99,8 @@ class CardDecisionsTests(unittest.IsolatedAsyncioTestCase):
     async def test_retry_uses_the_same_key_and_only_success_closes_the_card(self):
         unavailable = {"error": "tool_failed"}
         success = {"outcome": "executed"}
-        with (patch.object(orchestrator, "call_mcp", side_effect=[unavailable, success]) as execute,
+        with (patch.object(self.session.pep, "dispatch", create=True, new_callable=AsyncMock,
+                           side_effect=[unavailable, success]) as execute,
               patch.object(cards, "settle") as settle):
             first = await orchestrator._apply_card(self.session, self.card, "yes")
             self.assertTrue(first["pending"])
@@ -110,7 +112,7 @@ class CardDecisionsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(second["outcome"], "executed")
             self.assertEqual(settle.call_args_list, [call(self.session, self.card, "confirming"),
                                                     call(self.session, self.card, "confirmed")])
-        self.assertEqual([call.args[2]["idempotency_key"] for call in execute.await_args_list], ["tariff_change:pending"] * 2)
+        self.assertEqual([call.args[2] for call in execute.await_args_list], ["tariff_change:pending"] * 2)
 
     async def test_legacy_expired_waits_for_receipt_and_then_recovers_read_only(self):
         self.card.state = "expired"
@@ -167,7 +169,7 @@ class CardDecisionsTests(unittest.IsolatedAsyncioTestCase):
         manager = AsyncMock()
         manager.__aenter__.return_value = client
         with patch.object(service.httpx, "AsyncClient", return_value=manager):
-            await service.execute_action("demo", "contacts_update", '{"phone":"+79001234567"}', "contacts:p1")
+            await service.execute_action("demo", "contacts_update", '{"phone":"+79001234567"}', "contacts:p1", generation=1)
         self.assertEqual(client.post.await_args.kwargs["json"]["idempotency_key"], "contacts:p1")
 
     async def test_ticket_retries_share_the_key_for_a_turn(self):

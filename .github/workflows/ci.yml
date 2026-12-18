@@ -1,4 +1,3 @@
-# Поднимает контур из кода репозитория и гоняет smoke-проверки всех шагов.
 name: smoke
 
 on:
@@ -7,76 +6,98 @@ on:
 
 jobs:
   smoke:
+    name: smoke / ${{ matrix.suite }}
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [contract, extended]
     services:
       db:
         image: pgvector/pgvector:pg19
         env:
-          POSTGRES_USER: operator
-          POSTGRES_PASSWORD: operator
-          POSTGRES_DB: operator
+          POSTGRES_PASSWORD: postgres
         ports:
           - 5434:5432
         options: >-
-          --health-cmd "pg_isready -U operator -d operator"
+          --health-cmd "pg_isready -U postgres -d postgres"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 20
-
     env:
-      PG_DSN: postgresql://operator:operator@127.0.0.1:5434/operator
-      # smoke к модели не обращается, адрес заведомо мёртвый
       LLM_BASE_URL: http://127.0.0.1:9/v1
       LLM_MODEL: none
       LLM_API_KEY: none
-
     steps:
       - uses: actions/checkout@v7
-
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15"
           cache: pip
 
-      - name: Зависимости, схема и демо-данные
-        run: make setup
+      - name: Одноразовая учебная БД для этого задания
+        env:
+          PGPASSWORD: postgres
+        run: |
+          password="$(python -c 'import secrets; print(secrets.token_hex(24))')"
+          echo "::add-mask::$password"
+          psql -h 127.0.0.1 -p 5434 -U postgres -v ON_ERROR_STOP=1 \
+            -c "create role operator login password '$password'" \
+            -c "create database operator owner operator"
+          psql -h 127.0.0.1 -p 5434 -U postgres -d operator -v ON_ERROR_STOP=1 -c 'create extension vector'
+          echo "PG_DSN=postgresql://operator:$password@127.0.0.1:5434/operator" >> "$GITHUB_ENV"
 
-      - name: Тесты чата и карточек
-        run: python -m unittest discover -s tests -v
-
-      - name: Временный секрет для сервисов стенда
+      - name: Защищённый режим до setup
+        if: matrix.suite == 'extended'
         run: |
           token="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
           echo "::add-mask::$token"
           echo "INTERNAL_SERVICE_TOKEN=$token" >> "$GITHUB_ENV"
 
-      - name: Процессы контура
+      - name: Подготовка стенда
+        run: make setup
+
+      - name: Модульные тесты
+        if: matrix.suite == 'extended'
+        run: python -m unittest discover -s tests -v
+
+      - name: Запуск и проверка готовности
         run: |
           mkdir -p logs
           for svc in stand api actions pdp guardrail; do
-            nohup make -s "$svc" > "logs/$svc.log" 2>&1 &
+            setsid make -s "$svc" > "logs/$svc.log" 2>&1 &
+            echo "$!" >> logs/pids
           done
-          # Любой HTTP-ответ означает, что процесс слушает порт.
-          for _ in $(seq 1 30); do
-            down=0
-            for port in 8100 8000 8220 9100 8300; do
-              curl -s -o /dev/null "http://127.0.0.1:$port/" || down=1
-            done
-            [ "$down" = 0 ] && break
-            sleep 1
+          for port in 8100 8000 8220 9100 8300; do
+            curl -sS --retry 30 --retry-connrefused --retry-delay 1 --max-time 3 \
+              -o /dev/null "http://127.0.0.1:$port/"
           done
 
-      - name: Smoke без LLM
-        run: make smoke
-
-      - name: Сквозные сценарии guardrail
-        run: python -m tests.guardrail_integration
-
-      - name: Восстановление аудита и повторы
+      - name: Исходный G=2 и два полных прогона G=0–5
+        if: matrix.suite == 'contract'
         run: |
+          test -z "${INTERNAL_SERVICE_TOKEN+x}"
+          python scripts/check_contract.py
+          python -m tests.reset_integration
+
+      - name: Расширенная регрессия
+        if: matrix.suite == 'extended'
+        run: |
+          make smoke-extended
+          make reset
+          python -m tests.guardrail_integration
           make reset
           python -m tests.audit_integration
+          make reset
+          python -m tests.reset_integration
+
+      - name: Остановка групп процессов
+        if: always()
+        run: |
+          if test -f logs/pids; then
+            while read -r pid; do kill -TERM -- "-$pid" 2>/dev/null || true; done < logs/pids
+          fi
 
       - name: Логи процессов
         if: failure()

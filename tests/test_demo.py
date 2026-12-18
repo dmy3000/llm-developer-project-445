@@ -23,6 +23,7 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(internal_auth, "_TOKEN_FILE", self.path))
         self.enterContext(patch.dict(os.environ, INTERNAL_SERVICE_TOKEN=""))
         self.enterContext(patch.object(service.db, "execute"))
+        self.enterContext(patch.object(service.sandbox, "generation", return_value=1))
         internal_auth.provision()
 
     def client(self, app):

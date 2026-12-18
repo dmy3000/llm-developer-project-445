@@ -23,7 +23,7 @@ from agents.mcp import MCPServerStreamableHttp
 from mcp.shared.exceptions import MCPError
 
 from actions.contracts import ACTION_ERROR_CODE
-from core import config
+from core import action_channel, config, internal_auth
 from core.server_auth import FORBIDDEN_CODE
 
 
@@ -110,6 +110,10 @@ class McpPool:
         переподключение + один повтор. Ошибки самого инструмента
         (например forbidden по роли) возвращаются вызывающему.
         """
+        channel = action_channel.current.get()
+        if channel and tool_name in {"execute_action", "create_ticket"}:
+            async with asyncio.timeout(config.ACTION_CALL_TIMEOUT_SEC):
+                return await self._internal_call(tool_name, args, channel)
         if tool_name == "execute_action":
             return await self._execute_action(resource_key, tool_name, args)
         can_retry = tool_name != "create_ticket" or bool(args and args.get("idempotency_key"))
@@ -123,6 +127,16 @@ class McpPool:
             if not can_retry:
                 raise
             return await self._recover_and_retry(resource_key, tool_name, args)
+
+    async def _internal_call(self, name: str, args: dict | None, channel: action_channel.Channel) -> dict:
+        # Не меняем заголовки общего пула и не повторяем запрос с неизвестным результатом.
+        headers = {**internal_auth.headers(), action_channel.GENERATION: str(channel.generation),
+                   action_channel.ATTEMPT: channel.attempt}
+        params = {"url": f"{config.ACTIONS_URL}/internal-actions/mcp", "headers": headers,
+                  "httpx_client_factory": _client_factory, "auth": _ActionAuth(self.tokens, "actions"),
+                  "timeout": config.ACTION_MCP_TIMEOUT_SEC, "sse_read_timeout": config.ACTION_MCP_TIMEOUT_SEC}
+        async with MCPServerStreamableHttp(params=params, client_session_timeout_seconds=config.ACTION_MCP_TIMEOUT_SEC) as server:
+            return self._decode(await server.call_tool(name, args or {}))
 
     async def _execute_action(self, resource_key: str, tool_name: str, args: dict | None) -> dict:
         try:
@@ -157,6 +171,10 @@ class McpPool:
 
     async def _call_once(self, resource_key: str, tool_name: str, args: dict | None) -> dict:
         result = await self._servers[resource_key].call_tool(tool_name, args or {})
+        return self._decode(result)
+
+    @staticmethod
+    def _decode(result) -> dict:
         text = result.content[0].text if result.content else "{}"
         try:
             return json.loads(text)
@@ -164,9 +182,9 @@ class McpPool:
             return {"raw": text}
 
     async def close(self) -> None:
-        for server in self._servers.values():
+        servers, self._servers = self._servers, {}
+        for server in servers.values():
             try:
                 await server.__aexit__(None, None, None)
             except Exception:  # noqa: BLE001 — закрытие не должно ронять сессию
                 pass
-        self._servers.clear()

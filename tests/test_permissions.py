@@ -1,7 +1,6 @@
 """Проверки JWT и границ разрешения без модели и демо-базы."""
 from __future__ import annotations
 
-import json
 import time
 import unittest
 from types import SimpleNamespace
@@ -9,9 +8,8 @@ from unittest.mock import AsyncMock, patch
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
-from mcp.shared.exceptions import MCPError
 
-from actions import server
+from app import pep
 
 from core import config, guardrail_client
 from core.server_auth import JwtVerifier
@@ -255,19 +253,15 @@ class PolicyTransportTests(unittest.IsolatedAsyncioTestCase):
                 return PolicyDecision(False, "pdp_unavailable")
             return PolicyDecision(result["decision"] == "Allow", result["reason"], expires_at=result.get("expires_at"))
 
-        token = SimpleNamespace(subject=card["sub"], claims={"role": "client"}, scopes=["tariffs:write"])
         mutate = AsyncMock(return_value={"outcome": "executed"})
-        with (patch.object(server, "get_access_token", return_value=token),
-              patch.object(server.policy_client, "request", side_effect=send),
-              patch.object(server.actions, "execute_action", mutate)):
-            args = (card["action"], json.dumps(card["details"]), card["pending_id"],
-                    card["idempotency_key"], card["grant"], card["session_id"])
+        with (patch.object(pep.policy_client, "request", side_effect=send),
+              patch.object(pep.attempts, "register")):
+            result = await pep.Pep(card["session_id"], 1).dispatch(
+                SimpleNamespace(**card), card["grant"], card["idempotency_key"], "tr_original", mutate)
             if times < 2:
-                self.assertEqual((await server.execute_action(*args))["outcome"], "executed")
+                self.assertEqual(result["outcome"], "executed")
             else:
-                with self.assertRaises(MCPError) as error:
-                    await server.execute_action(*args)
-                self.assertEqual(error.exception.data["reason"], "pdp_unavailable")
+                self.assertEqual(result["reason"], "pdp_unavailable")
         self.assertEqual(len({entry["attempt_id"] for _, entry in seen}), 1)
         return policy.pdp.sessions["session"], mutate, seen
 

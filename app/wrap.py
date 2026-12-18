@@ -20,6 +20,7 @@ from actions.contracts import ACTION_ERROR_CODE, BUSINESS_RULE_CODES, PREPARE_AC
 from app import audit, cards, guardrail_client, permissions
 from app.sessions import Session
 from app.ticket_turns import SubmitTicket
+from core import action_channel
 from domain.actions import escalation_key
 
 
@@ -73,12 +74,16 @@ async def call_mcp(session: Session, name: str, args: dict, *, ticket_key: str |
 
 async def _call_mcp(session: Session, name: str, args: dict, *, ticket_key: str | None) -> dict:
     session.note(name)
+    channel = action_channel.current.get()
+    if name == "execute_action" and not channel:
+        return {"error": "denied", "reason": "permission_missing"}
     if name == "create_ticket":
-        args = {**args, "idempotency_key": ticket_key or escalation_key(session.trace_id)}
-    if name in {"create_ticket", "execute_action"}:
-        args = {**args, "execution_trace_id": audit.current_trace() or getattr(session, "trace_id", None)}
+        args = {**args, "idempotency_key": ticket_key or escalation_key(session.trace_id),
+                "execution_trace_id": audit.current_trace() or session.trace_id}
+        channel = action_channel.Channel(session.generation)
     try:
-        result = await session.pool.call(session.pool.resource_of(name), name, args)
+        with action_channel.current.set(channel):
+            result = await session.pool.call(session.pool.resource_of(name), name, args)
         return result if isinstance(result, dict) else {"error": "bad_result"}
     except MCPError as exc:
         if name in PREPARE_ACTIONS or name in {"create_ticket", "execute_action"}:

@@ -17,7 +17,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from core import config, db, internal_auth
+from core import config, db, internal_auth, demo as sandbox
 from domain.actions import TARIFF_REFUSALS
 from services.write_receipts import tariff_outcomes
 
@@ -306,9 +306,16 @@ async def policy_endpoint(request: Request) -> JSONResponse:
     demo = not internal_auth.authorized(request)
     if demo and (path not in ("/session", "/authorize", "/confirm") or not internal_auth.local_demo(request)):
         return internal_auth.unauthorized()
-    service: PolicyService = request.app.state.demo_policy if demo else request.app.state.policy
     try:
         body = await request.json()
+        generation = sandbox.generation()
+        state = request.app.state
+        if getattr(state, "generation", None) != generation:
+            state.policy, state.demo_policy = PolicyService(), PolicyService()
+            state.generation = generation
+        service = state.demo_policy if demo else state.policy
+        if not demo and body.get("generation", generation) != generation:
+            return JSONResponse(_result(False, "policy_session_missing"))
         if demo:
             # Учебный вызов проверяет правила в отдельной сессии без доступа к /claim.
             if not isinstance(body, dict) or not isinstance(body.get("session_id"), str) or not body["session_id"]:
@@ -337,7 +344,9 @@ async def policy_endpoint(request: Request) -> JSONResponse:
             if path == "/authorize" and stage not in ("Prepare", "Execute"):
                 raise ValueError("invalid_stage")
             result = service.authorize(body["session_id"], stage, body["input"])
-    except (TypeError, ValueError, KeyError, OverflowError):
+    except (DatabaseError, sandbox.UnsafeDatabase):
+        return JSONResponse({"error": "pdp_unavailable"}, status_code=503)
+    except (TypeError, ValueError, KeyError, OverflowError, AttributeError):
         return JSONResponse({"error": "invalid_request"}, status_code=400)
     if demo:
         result.pop("grant", None)

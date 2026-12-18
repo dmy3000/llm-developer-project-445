@@ -97,19 +97,26 @@ async def prepare_contacts_update(sub: str, phone: str | None = None, email: str
 
 
 async def execute_action(sub: str, action: str, details_json: str, idempotency_key: str, *,
-                         execution_trace_id: str | None = None) -> dict:
+                         generation: int, attempt: str | None = None) -> dict:
     try:
         details = json.loads(details_json)
     except ValueError as exc:
         raise ActionError("bad_arguments", "Повреждены данные действия.") from exc
     if not isinstance(details, dict):
         raise ActionError("bad_arguments", "Повреждены данные действия.")
-    if action == "tariff_change" and isinstance(details.get("tariff"), str) and idempotency_key:
+    if (action == "tariff_change" and isinstance(details.get("tariff"), str) and idempotency_key
+            and details.keys() <= {"tariff", "expected_terms"}):
         path = "/mock/billing/tariff-change"
         payload = {"tariff": details["tariff"], "idempotency_key": idempotency_key}
         if "expected_terms" in details:
+            terms = details["expected_terms"]
+            if (not isinstance(terms, dict) or set(terms) != {
+                "current_tariff", "target_tariff", "current_price", "target_price",
+            } or TariffTerms.from_payload(terms) is None):
+                raise ActionError("bad_arguments", "Повреждены условия тарифа.")
             payload["expected_terms"] = details["expected_terms"]
-    elif action == "service_toggle" and isinstance(details.get("service"), str) and type(details.get("enabled")) is bool:
+    elif (action == "service_toggle" and isinstance(details.get("service"), str)
+          and type(details.get("enabled")) is bool and details.keys() == {"service", "enabled"}):
         path = "/mock/crm/toggle-service"
         payload = {"service": normalize_service(details["service"], SERVICE_CATALOG),
                    "enabled": details["enabled"], "idempotency_key": idempotency_key}
@@ -125,17 +132,16 @@ async def execute_action(sub: str, action: str, details_json: str, idempotency_k
     else:
         raise ActionError("bad_arguments", "Повреждены данные действия.")
 
-    if execution_trace_id is not None:
-        payload["execution_trace_id"] = execution_trace_id
+    payload.update(generation=generation, attempt=attempt)
     async with httpx.AsyncClient(base_url=config.STAND_URL, trust_env=False) as client:
         return (await client.post(path, json={"sub": sub, **payload}, headers=internal_auth.headers())).raise_for_status().json()
 
 
 async def create_ticket(sub: str, subject: str, note: str, idempotency_key: str | None = None, *,
-                        execution_trace_id: str | None = None) -> dict:
+                        generation: int, execution_trace_id: str | None = None) -> dict:
     if not subject.strip() or not note.strip():
         raise ActionError("bad_ticket", "Укажите тему и краткое описание обращения.")
-    payload = {"sub": sub, "subject": subject.strip(), "note": note.strip(), "idempotency_key": idempotency_key}
+    payload = {"generation": generation, "sub": sub, "subject": subject.strip(), "note": note.strip(), "idempotency_key": idempotency_key}
     if execution_trace_id is not None:
         payload["execution_trace_id"] = execution_trace_id
     async with httpx.AsyncClient(base_url=config.STAND_URL, trust_env=False) as client:

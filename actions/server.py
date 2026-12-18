@@ -1,10 +1,8 @@
 """Локальный MCP-сервер действий для учебного стенда."""
 from __future__ import annotations
 
-import asyncio
 import json
-import secrets
-import time
+import re
 from collections.abc import Awaitable
 from contextlib import asynccontextmanager
 
@@ -14,10 +12,10 @@ from starlette.applications import Starlette
 from starlette.routing import Mount
 
 from actions import service as actions
-from actions.contracts import ACTION_ERROR_CODE, BUSINESS_RULE_CODES, ActionError
-from core import config, guardrail_client, policy_client
+from actions.contracts import ACTION_ERROR_CODE, ActionError
+from core import action_channel, attempts, config, demo, guardrail_client, internal_auth
 from core.server_auth import make_mcp_server
-from domain.actions import PolicyDecision
+from domain.actions import Operation
 
 mcp = make_mcp_server("actions", resource=config.RESOURCES["actions"])
 
@@ -41,22 +39,6 @@ async def _tool_result(result: Awaitable[dict]) -> dict:
         return await result
     except ActionError as exc:
         raise MCPError(code=ACTION_ERROR_CODE, message=exc.code, data=exc.to_tool_result()) from exc
-
-
-async def _policy_transition(path: str, payload: dict, deadline: float) -> PolicyDecision:
-    result = PolicyDecision(False, "pdp_unavailable")
-    for _ in range(config.PDP_REQUEST_ATTEMPTS):
-        now = asyncio.get_running_loop().time()
-        if now >= deadline:
-            break
-        try:
-            async with asyncio.timeout_at(min(deadline, now + config.PDP_REQUEST_TIMEOUT_SEC)):
-                result = await policy_client.request(path, payload)
-        except TimeoutError:
-            continue
-        if result.reason != "pdp_unavailable":
-            return result
-    return result
 
 
 @mcp.tool()
@@ -85,64 +67,31 @@ async def prepare_contacts_update(phone: str | None = None, email: str | None = 
 
 
 @mcp.tool()
-async def execute_action(action: str, details_json: str, pending_id: str, idempotency_key: str,
-                         policy_grant: str | None = None, policy_session_id: str | None = None,
-                         execution_trace_id: str | None = None) -> dict:
-    """Исполнить действие по разрешению PDP, связанному с карточкой и владельцем."""
+async def execute_action(action: str, details_json: str, pending_id: str, idempotency_key: str) -> dict:
+    """Учебная операция от имени владельца проверенного JWT."""
     sub = _subject(write=True)
-    if not policy_grant or not policy_session_id:
-        raise _error("denied", "Разрешение на исполнение отсутствует.", reason="permission_missing")
+    channel = action_channel.current.get()
+    generation = channel.generation if channel else demo.generation()
     try:
         details = json.loads(details_json)
-        if not isinstance(details, dict):
+        if not isinstance(details, dict) or not pending_id.strip() or not idempotency_key.strip():
             raise ValueError
     except ValueError as exc:
         raise _error("bad_arguments", "Повреждены данные действия.") from exc
-    attempt_id = secrets.token_hex(16)
-    binding = {"grant": policy_grant, "sub": sub, "session_id": policy_session_id, "attempt_id": attempt_id}
-    operation = {**binding, "action": action, "details": details,
-                 "pending_id": pending_id, "idempotency_key": idempotency_key}
-    clock = asyncio.get_running_loop().time
-    deadline = clock() + config.ACTION_EXECUTION_TIMEOUT_SEC
-    status = "not_started"
-    try:
-        decision = await _policy_transition("/claim", operation, deadline)
-        if not decision.allowed:
-            # При потере обоих ответов /claim резерв мог быть создан.
-            if decision.reason != "pdp_unavailable":
-                status = None
-            raise _error("denied", "PDP не разрешил исполнение.", reason=decision.reason)
-        decision = await _policy_transition("/start", operation, deadline)
-        if not decision.allowed:
-            raise _error("denied", "PDP не разрешил отправить действие.", reason=decision.reason)
-        if decision.expires_at is None or time.time() >= decision.expires_at:
-            raise _error("denied", "Срок карточки истёк.", reason="confirmation_expired")
-        guard = await guardrail_client.check(guardrail_client.payload_text(details), mode="output")
-        if guard.failure:
-            raise _error("denied", "Действие заблокировано проверкой безопасности.", reason=guard.failure,
+    if channel:
+        if not attempts.matches(channel.attempt, generation, pending_id, idempotency_key,
+                                Operation.from_payload(sub, action, details)):
+            raise _error("denied", "Попытка не подтверждена.", reason="permission_missing")
+    else:
+        idempotency_key = "direct:" + idempotency_key
+    guard = await guardrail_client.check(guardrail_client.payload_text(details), mode="output")
+    if guard.failure:
+        raise _error("denied", "Действие заблокировано проверкой безопасности.", reason=guard.failure,
                      category=guard.category)
-        if clock() >= deadline or time.time() >= decision.expires_at:
-            raise _error("denied", "Время начала отправки истекло.", reason="pdp_unavailable")
-        status = "uncertain"
-        async with asyncio.timeout_at(min(deadline, clock() + config.ACTION_WRITE_TIMEOUT_SEC)):
-            result = await _tool_result(actions.execute_action(
-                sub, action, details_json, idempotency_key, execution_trace_id=execution_trace_id,
-            ))
-        outcome = result.get("outcome")
-        if outcome in {"executed", "duplicate", "updated", "toggled"}:
-            status = "committed"
-        elif outcome in BUSINESS_RULE_CODES or outcome in {
-            "unknown_tariff", "unknown_service", "idempotency_conflict", "stale_terms",
-        }:
-            status = "failed"
-        return result
-    except MCPError as exc:
-        if exc.message in {"bad_arguments", "unknown_service", "bad_phone", "bad_email"}:
-            status = "failed"
-        raise
-    finally:
-        if status is not None:
-            await _policy_transition("/finish", {**binding, "status": status}, deadline)
+    return await _tool_result(actions.execute_action(
+        sub, action, details_json, idempotency_key, generation=generation,
+        attempt=channel.attempt if channel else None,
+    ))
 
 
 @mcp.tool()
@@ -150,12 +99,16 @@ async def create_ticket(subject: str, note: str, idempotency_key: str | None = N
                         execution_trace_id: str | None = None) -> dict:
     """Передать обращение абонента оператору."""
     sub = _subject()
+    channel = action_channel.current.get()
+    generation = channel.generation if channel else demo.generation()
+    if not channel and idempotency_key:
+        idempotency_key = "direct:" + idempotency_key
     guard = await guardrail_client.check(guardrail_client.payload_text((subject, note)), mode="input")
     if guard.failure:
         raise _error("denied", "Обращение заблокировано проверкой безопасности.", reason=guard.failure,
                      category=guard.category)
     return await _tool_result(actions.create_ticket(sub, subject, note, idempotency_key,
-                                                   execution_trace_id=execution_trace_id))
+                                                   generation=generation, execution_trace_id=execution_trace_id))
 
 
 @asynccontextmanager
@@ -164,4 +117,28 @@ async def lifespan(_: Starlette):
         yield
 
 
-app = Starlette(routes=[Mount("/actions", app=mcp.streamable_http_app())], lifespan=lifespan)
+async def _channel(ctx, call_next):
+    if ctx.method != "tools/call":
+        return await call_next(ctx)
+    request = ctx.request
+    if request is None:
+        raise _error("denied", "Нет контекста запроса.", reason="invalid_channel")
+    channel = None
+    if request.url.path == "/internal-actions/mcp":
+        attempt = request.headers.get(action_channel.ATTEMPT, "")
+        generation = request.headers.get(action_channel.GENERATION, "")
+        if (not internal_auth.authorized(request) or not re.fullmatch(r"[0-9]{1,18}", generation)
+                or ((ctx.params or {}).get("name") != "create_ticket" and not re.fullmatch(r"[a-f0-9]{32}", attempt))):
+            raise _error("denied", "Нет привязки запроса.", reason="invalid_channel")
+        channel = action_channel.Channel(int(generation), attempt)
+    elif request.url.path != "/actions/mcp" or any(
+        name in request.headers for name in (internal_auth.HEADER, action_channel.ATTEMPT, action_channel.GENERATION)
+    ):
+        raise _error("denied", "Недопустимый канал.", reason="invalid_channel")
+    with action_channel.current.set(channel):
+        return await call_next(ctx)
+
+
+mcp.middleware.append(_channel)
+transport = mcp.streamable_http_app()
+app = Starlette(routes=[Mount("/actions", app=transport), Mount("/internal-actions", app=transport)], lifespan=lifespan)

@@ -77,6 +77,17 @@ class Operation:
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return cls(sub, action, hashlib.sha256(encoded.encode()).hexdigest())
 
+    @classmethod
+    def from_card(cls, sub: str, action: str, details: dict) -> Operation:
+        """Привести поля карточки к формату квитанций бизнес-системы."""
+        if action == "tariff_change":
+            terms = TariffTerms.from_payload(details.get("expected_terms"))
+            details = {"target": details["tariff"], "require_terms": "expected_terms" in details,
+                       "expected_terms": terms.to_payload() if terms else None}
+        elif action == "contacts_update":
+            details = {"phone": details.get("phone"), "email": details.get("email")}
+        return cls.from_payload(sub, action, details)
+
     def accepts_receipt(self, sub: str, action: str, request_hash: str | None) -> bool:
         # У результатов, сохранённых до добавления отпечатка, сохраняем возможность повтора.
         return self.sub == sub and self.action == action and request_hash in (None, self.request_hash)

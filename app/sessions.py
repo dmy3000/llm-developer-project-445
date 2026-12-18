@@ -18,7 +18,7 @@ from app.card_turns import CardDecisionTurn, CardTurn
 from app.ticket_turns import TicketTurn
 from app.pep import Pep, SessionPreparation
 from app.permissions import Allowlist, allowlist_from_claims
-from core import config, db
+from core import config, db, demo
 from core.mcpclient import McpPool
 from core.tokens import Tokens
 
@@ -29,6 +29,7 @@ class Session:
     user: config.User
     tokens: Tokens
     pool: McpPool
+    generation: int = 0
     thread: list = field(default_factory=list)   # история планировщика
     trace: list[str] = field(default_factory=list)
     trace_id: str = ""                           # сквозной id текущего хода
@@ -48,7 +49,7 @@ class Session:
     processing_messages: Counter[uuid.UUID] = field(default_factory=Counter)
 
     def __post_init__(self) -> None:
-        self.pep = Pep(self.session_id)
+        self.pep = Pep(self.session_id, self.generation)
 
     async def refresh_permissions(self) -> Allowlist:
         permissions = allowlist_from_claims(await self.tokens.claims())
@@ -69,16 +70,17 @@ async def open_session(login: str) -> Session:
     if user is None:
         raise KeyError(f"неизвестный пользователь: {login}")
 
+    generation = _sync_generation()
     tokens = Tokens(login)
     pool = McpPool(tokens, resource_keys=("crm", "billing", "kb", "actions"))
-    session = Session(login=login, user=user, tokens=tokens, pool=pool)
+    session = Session(login=login, user=user, tokens=tokens, pool=pool, generation=generation)
     try:
         await session.refresh_permissions()
         await pool.connect()
-        db.execute(
-            "insert into sessions(session_id, login, sub) values (%s, %s, %s)",
-            (session.session_id, login, user.sub),
-        )
+        with db.connect() as conn, conn.cursor() as cur:
+            demo.write_lock(cur, generation)
+            cur.execute("insert into sessions(session_id, login, sub) values (%s, %s, %s)",
+                        (session.session_id, login, user.sub))
     except BaseException:
         await pool.close()
         raise
@@ -86,7 +88,17 @@ async def open_session(login: str) -> Session:
     return session
 
 
+def _sync_generation() -> int:
+    generation = demo.generation()
+    for sid, session in list(SESSIONS.items()):
+        if session.generation != generation:
+            del SESSIONS[sid]
+            asyncio.create_task(session.pool.close())
+    return generation
+
+
 def get(session_id: str) -> Session | None:
+    _sync_generation()
     return SESSIONS.get(session_id)
 
 

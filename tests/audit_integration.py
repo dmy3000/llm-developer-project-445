@@ -11,13 +11,10 @@ from uuid import uuid4
 import httpx
 import psycopg
 from psycopg import sql
-from mcp.shared.exceptions import MCPError
 
-from actions import server as action_server
 from app import audit, card_turns, cards, idempotency, orchestrator, sessions, wrap
 from app.main import app
 from core import config, db, internal_auth, policy_client
-from core.server_auth import JwtVerifier
 from domain.actions import PolicyDecision
 
 
@@ -85,18 +82,26 @@ async def check_tariff_failure(client, session, phase: str) -> None:
     real_call = orchestrator.call_mcp
     write_traces = []
 
+    dispatch = session.pep.dispatch
+    attempts = []
+
+    async def before_claim(*args):
+        attempts.append(audit.current_trace())
+        if len(attempts) == 1 and phase == "before_write":
+            return {"error": "tool_failed"}
+        return await dispatch(*args)
+
     async def lose_response(session, name, args):
         assert name == "execute_action"
         write_traces.append(audit.current_trace())
-        if len(write_traces) == 1 and phase == "before_write":
-            return {"error": "tool_failed"}
         result = await real_call(session, name, args)
         if len(write_traces) == 1 and phase == "after_commit":
             assert result["outcome"] == "executed"
             return {"error": "tool_failed"}
         return result
 
-    with patch.object(orchestrator, "call_mcp", side_effect=lose_response):
+    with (patch.object(orchestrator, "call_mcp", side_effect=lose_response),
+          patch.object(session.pep, "dispatch", side_effect=before_claim)):
         with reject_success_insert(key) if phase == "audit_write" else nullcontext():
             first = await decide(client, card)
         after_first = tariff_writes(session)
@@ -120,7 +125,8 @@ async def check_tariff_failure(client, session, phase: str) -> None:
     final = tariff_writes(session)
     assert len(final) == len(initial) + 1 and final[:-1] == initial
     if phase == "before_write":
-        assert after_first == initial and len(write_traces) == 2 and repeated["outcome"] == "executed"
+        assert after_first == initial and len(attempts) == 2 and write_traces == attempts[1:]
+        assert repeated["outcome"] == "executed"
         assert outcomes(session, key) == ["error", "executed", "duplicate_suppressed"]
     else:
         assert after_first == final and len(write_traces) == 1 and repeated["outcome"] == "duplicate"
@@ -342,6 +348,42 @@ async def check_private_data(client, session) -> None:
     print("Аудит контактов содержит только имя изменённого поля, метрика подготовки — ID карточки")
 
 
+async def check_contact_recovery(client, session) -> None:
+    real_call = orchestrator.call_mcp
+    for lost in (False, True):
+        email = f"recovery-{int(lost)}@example.test"
+        card = await prepare(session, "prepare_contacts_update", {"email": email})
+        key = f"contacts_update:{card.pending_id}"
+        original = []
+
+        async def send(owner, name, args):
+            original.append(audit.current_trace())
+            result = await real_call(owner, name, args)
+            assert result["outcome"] == "updated"
+            return {"error": "tool_failed"} if lost else result
+
+        def subscriber():
+            return db.fetchone("select email,xmin::text as version from subscribers where sub=%s", (session.user.sub,))
+
+        with patch.object(orchestrator, "call_mcp", side_effect=send) as dispatch:
+            with reject_success_insert(key):
+                first = await decide(client, card)
+                assert first["pending"] if lost else first["audit_state"] == "unavailable"
+            saved = await idempotency.read_result(key, session.user.sub, card.action)
+            assert saved and saved.executed_at and original == [saved.execution_trace_id]
+            changed = subscriber()
+            assert changed["email"] == email
+            with patch.object(config, "PDP_URL", "http://127.0.0.1:9"):
+                for expected in ("added", "exists"):
+                    result = await decide(client, card)
+                    assert result["outcome"] == "duplicate" and result["audit_state"] == expected
+            dispatch.assert_awaited_once()
+        success, = [r for r in audit_rows(session, key) if r["outcome"] == "executed"]
+        assert success["trace_id"] == original[0] and success["executed_at"] == saved.executed_at
+        assert changed == subscriber()
+    print("Контакты после сбоя аудита и потери ответа — исходные время и trace_id, одна запись")
+
+
 async def check_legacy_receipts(client, session) -> None:
     for history_count in (0, 1, 2):
         card = cards.create(session, cards.draft(session, "tariff_change", {"tariff": "Базовый"}, {}))
@@ -437,33 +479,33 @@ async def check_late_tariff_commit(client, session) -> None:
 async def check_lost_policy_finish(client, session) -> None:
     before = tariff_writes(session)
     send_policy = policy_client.request
-    token = await JwtVerifier(config.RESOURCES["actions"]).verify_token(await session.tokens.get("actions"))
-    assert token is not None and token.subject == session.user.sub
+    real_call = orchestrator.call_mcp
 
     async def lose_finish(path, body):
         if path == "/finish":
             return PolicyDecision(False, "pdp_unavailable")
         return await send_policy(path, body)
 
-    def use_actions_locally(expected):
+    @contextmanager
+    def lose_finish_during(expected):
         async def send(session, name, args):
             assert name == "execute_action"
-            with (patch.object(action_server, "get_access_token", return_value=token),
-                  patch.object(policy_client, "request", side_effect=lose_finish)):
-                result = await action_server.execute_action(**args, execution_trace_id=audit.current_trace())
+            result = await real_call(session, name, args)
             assert result["outcome"] == expected
             return result if expected == "executed" else {"error": "tool_failed"}
 
-        return patch.object(orchestrator, "call_mcp", side_effect=send)
+        with (patch.object(orchestrator, "call_mcp", side_effect=send),
+              patch.object(policy_client, "request", side_effect=lose_finish)):
+            yield
 
     first = await prepare(session, "prepare_tariff_change", {"tariff": "Игровой"})
-    with use_actions_locally("executed"):
+    with lose_finish_during("executed"):
         assert (await decide(client, first))["outcome"] == "executed"
 
     refused = await prepare(session, "prepare_tariff_change", {"tariff": "Семейный"})
     db.execute("update tariffs set price_rub = price_rub + 1 where name = %s", ("Семейный",))
     try:
-        with use_actions_locally("stale_terms"):
+        with lose_finish_during("stale_terms"):
             assert (await decide(client, refused))["outcome"] == "unavailable"
     finally:
         db.execute("update tariffs set price_rub = price_rub - 1 where name = %s", ("Семейный",))
@@ -494,8 +536,6 @@ async def check_retry_after_not_started(client, session, *, tariff: bool = False
     message_id = uuid4()
     session.card_turns[message_id] = card_turns.CardTurn("Подготовь действие", "Подготовь карточку", pending_id=card.pending_id)
     body = {"session_id": session.session_id, "message_id": str(message_id)}
-    token = await JwtVerifier(config.RESOURCES["actions"]).verify_token(await session.tokens.get("actions"))
-    assert token is not None
     send_policy = policy_client.request
     real_call = orchestrator.call_mcp
     previous_attempt = None
@@ -509,17 +549,14 @@ async def check_retry_after_not_started(client, session, *, tariff: bool = False
             return PolicyDecision(False, "pdp_unavailable")
         return result
 
-    async def stop_before_write(session, name, args):
-        assert name == "execute_action"
-        with (patch.object(action_server, "get_access_token", return_value=token),
-              patch.object(policy_client, "request", side_effect=lose_start_reply),
-              patch.object(action_server.actions, "execute_action", new_callable=AsyncMock) as mutate):
-            with expect_mcp_unavailable():
-                await action_server.execute_action(**args)
-        mutate.assert_not_awaited()
-        return {"error": "denied", "reason": "pdp_unavailable"}
+    @contextmanager
+    def stop_before_write():
+        with (patch.object(policy_client, "request", side_effect=lose_start_reply),
+              patch.object(orchestrator, "call_mcp", new_callable=AsyncMock) as mutate):
+            yield
+            mutate.assert_not_awaited()
 
-    with patch.object(orchestrator, "call_mcp", side_effect=stop_before_write):
+    with stop_before_write():
         first = await decide(client, card)
     assert first["pending"] and bool(first.get("reconcile_only")) == tariff
     assert previous_attempt is not None and not card.deadline_passed()
@@ -549,10 +586,9 @@ async def check_retry_after_not_started(client, session, *, tariff: bool = False
             writes.assert_not_awaited()
 
         old_attempt, stale_reference = previous_attempt, response["retry_ref"]
-        with patch.object(orchestrator, "call_mcp", side_effect=stop_before_write) as writes:
+        with stop_before_write():
             second = await decide(client, card, retry_ref=stale_reference)
             assert second["reconcile_only"]
-            writes.assert_awaited_once()
         assert old_attempt["idempotency_key"] == previous_attempt["idempotency_key"]
         assert old_attempt["grant"] != previous_attempt["grant"]
         with patch.object(orchestrator, "call_mcp", new_callable=AsyncMock) as writes:
@@ -595,17 +631,23 @@ async def check_retry_after_not_started(client, session, *, tariff: bool = False
             writes.assert_not_awaited()
             assert tariff_writes(session) == before
 
+    async def check_grant(path, payload):
+        if path == "/claim":
+            assert payload["grant"] != previous_attempt["grant"]
+            if reserved_grant is not None:
+                assert payload["grant"] == reserved_grant
+        return await send_policy(path, payload)
+
     async def confirm_fresh(session, name, args):
-        assert args["policy_grant"] != previous_attempt["grant"]
-        if reserved_grant is not None:
-            assert args["policy_grant"] == reserved_grant
+        assert set(args) == {"action", "pending_id", "details_json", "idempotency_key"}
         assert args["idempotency_key"] == previous_attempt["idempotency_key"]
         assert not (await send_policy("/start", previous_attempt)).allowed
         result = await real_call(session, name, args)
         assert not (await send_policy("/finish", {**previous_attempt, "status": "not_started"})).allowed
         return result
 
-    with patch.object(orchestrator, "call_mcp", side_effect=confirm_fresh) as writes:
+    with (patch.object(orchestrator, "call_mcp", side_effect=confirm_fresh) as writes,
+          patch.object(policy_client, "request", side_effect=check_grant)):
         replies = await asyncio.gather(decide(client, card, **decision), decide(client, card, **decision))
     assert {reply["outcome"] for reply in replies} == {"executed" if tariff else "toggled", "duplicate"}
     writes.assert_awaited_once()
@@ -617,16 +659,6 @@ async def check_retry_after_not_started(client, session, *, tariff: bool = False
     assert db.fetchone("select enabled from subscriber_services where sub = %s and service = 'Роуминг'",
                        (session.user.sub,)) == {"enabled": True}
     print("После not_started выполнен один вызов CRM. Повтор и сообщения от старой попытки действие не исполнили.")
-
-
-@contextmanager
-def expect_mcp_unavailable():
-    try:
-        yield
-    except MCPError as exc:
-        assert exc.data["reason"] == "pdp_unavailable"
-    else:
-        raise AssertionError("Ожидался сбой после потери ответов /start")
 
 
 @asynccontextmanager
@@ -652,6 +684,7 @@ async def main() -> None:
             await check_ticket(client, session)
             await check_declines(client, session)
             await check_private_data(client, session)
+            await check_contact_recovery(client, session)
             await check_legacy_receipts(client, session)
         for scenario in (check_late_tariff_commit, check_lost_policy_finish, check_retry_after_not_started,
                          check_confirmed_audit_recovery,

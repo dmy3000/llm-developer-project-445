@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import re
 
+import psycopg
+
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from core import config, internal_auth
+from core import config, demo, internal_auth, seed
 from domain.actions import TariffTerms
 from services import store
 
@@ -72,7 +74,7 @@ async def crm_contacts(request: Request) -> JSONResponse:
     result = store.set_contacts(
         body.get("sub", ""), phone=body.get("phone"), email=body.get("email"),
         idempotency_key=body.get("idempotency_key"),
-        execution_trace_id=_execution_trace(body),
+        generation=body.get("generation"), attempt=body.get("attempt"),
     )
     return JSONResponse(result)
 
@@ -84,7 +86,7 @@ async def crm_toggle_service(request: Request) -> JSONResponse:
     body = await request.json()
     result = store.toggle_service(
         body.get("sub", ""), body.get("service", ""), bool(body.get("enabled", True)),
-        idempotency_key=body.get("idempotency_key"), execution_trace_id=_execution_trace(body),
+        idempotency_key=body.get("idempotency_key"), generation=body.get("generation"), attempt=body.get("attempt"),
     )
     return JSONResponse(result)
 
@@ -115,7 +117,7 @@ async def billing_tariff_change(request: Request) -> JSONResponse:
         idempotency_key=body.get("idempotency_key", ""),
         expected_terms=TariffTerms.from_payload(body.get("expected_terms")),
         require_terms="expected_terms" in body,
-        execution_trace_id=_execution_trace(body),
+        generation=body.get("generation"), attempt=body.get("attempt"),
     )
     return JSONResponse(result)
 
@@ -132,18 +134,25 @@ async def tickets_create(request: Request) -> JSONResponse:
     body = await request.json()
     result = store.create_ticket(
         body.get("sub", ""), body.get("subject", ""), body.get("note", ""), body.get("idempotency_key"),
-        execution_trace_id=_execution_trace(body),
+        generation=body.get("generation"), execution_trace_id=_execution_trace(body),
     )
     return JSONResponse(result)
 
 
 async def admin_reset(request: Request) -> JSONResponse:
     """POST /mock/admin/reset — вернуть демо-данные в исходное состояние."""
-    if not internal_auth.authorized(request):
+    if not internal_auth.authorized(request) and not internal_auth.local_reset(request):
         return internal_auth.unauthorized()
-    from core import seed as seed_mod
-
-    stats = seed_mod.seed()
+    if request.scope["query_string"] or await request.body():
+        return JSONResponse({"error": "empty_request_required"}, status_code=400)
+    try:
+        stats = seed.seed()
+    except demo.ResetBusy:
+        return JSONResponse({"error": "reset_busy"}, status_code=409)
+    except demo.UnsafeDatabase:
+        return JSONResponse({"error": "wrong_database"}, status_code=403)
+    except psycopg.Error:
+        return JSONResponse({"error": "reset_failed"}, status_code=503)
     return JSONResponse({"ok": True, **stats})
 
 

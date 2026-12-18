@@ -23,8 +23,11 @@ def connect() -> psycopg.Connection:
 
 def migrate() -> list[str]:
     """Применить db/*.sql по порядку; идемпотентно (create if not exists)."""
+    from core import demo
+
     applied = []
     with connect() as conn, conn.cursor() as cur:
+        demo.provision(cur)
         for sql_file in sorted(DB_DIR.glob("*.sql")):
             cur.execute(sql_file.read_text(encoding="utf-8"))
             applied.append(sql_file.name)

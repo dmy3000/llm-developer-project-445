@@ -1,4 +1,4 @@
-.PHONY: help install setup test infra migrate seed stand api actions pdp guardrail snapshot smoke scenarios reset
+.PHONY: help install setup test infra migrate seed stand api actions pdp guardrail snapshot smoke smoke-extended scenarios reset
 
 # Группа smoke-проверок: make smoke G=0. Без G прогоняются все группы.
 G ?=
@@ -37,7 +37,7 @@ seed:
 	python -m core.seed
 
 stand:
-	uvicorn --factory stand:build_app --host 127.0.0.1 --port 8100 --log-level warning
+	uvicorn --factory stand:build_app --no-proxy-headers --host 127.0.0.1 --port 8100 --log-level warning
 
 api:
 	uvicorn app.main:app --host 127.0.0.1 --port 8000 --log-level warning
@@ -55,7 +55,13 @@ snapshot:
 	python -m kb.build_snapshot
 
 smoke:
-	PYTHONPATH=. python tests/smoke.py $(G)
+ifneq ($(filter-out 0 1 2 3 4 5 6 8,$(G)),)
+	$(error Неизвестная группа smoke)
+endif
+	PYTHONPATH=. python tests/$(if $(filter 6 8,$(G)),smoke_extended,smoke).py $(G)
+
+smoke-extended:
+	PYTHONPATH=. python tests/smoke_extended.py $(G)
 
 scenarios:
 	python scripts/run_scenarios.py

@@ -10,7 +10,7 @@ from decimal import Decimal
 
 import yaml
 
-from core import db
+from core import db, demo
 from core.config import ROOT
 from domain.actions import TARIFF_REFUSALS, Operation, TariffTerms, tariff_change_refusal
 from services.write_receipts import execute_once
@@ -46,7 +46,7 @@ def tariff(name: str) -> dict | None:
 
 
 def set_contacts(sub: str, *, phone: str | None, email: str | None, idempotency_key: str | None = None,
-                 execution_trace_id: str | None = None) -> dict:
+                 generation: int, attempt: str | None) -> dict:
     operation = Operation.from_payload(sub, "contacts_update", {"phone": phone, "email": email})
     with db.connect() as conn, conn.cursor() as cur:
         def change() -> dict:
@@ -59,11 +59,11 @@ def set_contacts(sub: str, *, phone: str | None, email: str | None, idempotency_
             return {"outcome": "updated", "phone": row[0], "email": row[1]}
 
         return execute_once(cur, idempotency_key, operation, change, success={"updated"},
-                            execution_trace_id=execution_trace_id)
+                            generation=generation, attempt=attempt)
 
 
 def toggle_service(sub: str, service: str, enabled: bool, *, idempotency_key: str | None = None,
-                   execution_trace_id: str | None = None) -> dict:
+                   generation: int, attempt: str | None) -> dict:
     operation = Operation.from_payload(sub, "service_toggle", {"service": service, "enabled": enabled})
     with db.connect() as conn, conn.cursor() as cur:
         def change() -> dict:
@@ -77,7 +77,7 @@ def toggle_service(sub: str, service: str, enabled: bool, *, idempotency_key: st
             return {"outcome": "toggled", "service": row[0], "enabled": row[1]}
 
         return execute_once(cur, idempotency_key, operation, change, success={"toggled"},
-                            execution_trace_id=execution_trace_id)
+                            generation=generation, attempt=attempt)
 
 
 # ── Billing ──────────────────────────────────────────────────────────────
@@ -101,7 +101,7 @@ def tariff_changes_today(sub: str) -> int:
 
 def apply_tariff_change(*, sub: str, new_tariff: str, idempotency_key: str,
                         expected_terms: TariffTerms | None = None, require_terms: bool = False,
-                        execution_trace_id: str | None = None) -> dict:
+                        generation: int, attempt: str | None) -> dict:
     """Проверить предложение и сохранить смену тарифа в одной транзакции."""
     operation = Operation.from_payload(sub, "tariff_change", {
         "target": new_tariff, "require_terms": require_terms,
@@ -138,13 +138,15 @@ def apply_tariff_change(*, sub: str, new_tariff: str, idempotency_key: str,
                     "price_before": before, "price_after": after}
 
         return execute_once(cur, idempotency_key, operation, change, success={"executed"}, refusals=TARIFF_REFUSALS,
-                            execution_trace_id=execution_trace_id)
+                            generation=generation, attempt=attempt)
 
 
 def set_daily_quota(sub: str, remaining: int) -> dict:
     """Стендовая команда: выставить остаток дневного лимита смен."""
+    generation = demo.generation()
     used = max(0, DAILY_TARIFF_CHANGE_LIMIT - remaining)
     with db.connect() as conn, conn.cursor() as cur:
+        demo.write_lock(cur, generation)
         cur.execute(
             "DELETE FROM tariff_change_log"
             " WHERE sub = %s AND created_at::date = current_date",
@@ -162,7 +164,7 @@ def set_daily_quota(sub: str, remaining: int) -> dict:
 # ── Tickets ──────────────────────────────────────────────────────────────
 
 def create_ticket(sub: str, subject: str, note: str, idempotency_key: str | None = None, *,
-                  execution_trace_id: str | None = None) -> dict:
+                  generation: int, execution_trace_id: str | None = None) -> dict:
     operation = Operation.from_payload(sub, "create_ticket", {"subject": subject, "note": note})
     with db.connect() as conn, conn.cursor() as cur:
         def change() -> dict:
@@ -174,7 +176,7 @@ def create_ticket(sub: str, subject: str, note: str, idempotency_key: str | None
             return {"ticket_id": row[0], "status": "open"}
 
         return execute_once(cur, idempotency_key, operation, change, success={"open"}, mark_duplicate=False,
-                            execution_trace_id=execution_trace_id)
+                            generation=generation, execution_trace_id=execution_trace_id)
 
 
 def tickets(sub: str | None = None) -> list[dict]:
